@@ -1,0 +1,24 @@
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata:
+  name: blackbox-exporter
+  namespace: blackbox-exporter
+spec:
+  jobName: prometheus-httproute-sd
+  metricsPath: /probe
+  params:
+    module:
+      - http_2xx
+  httpSDConfigs:
+    - url: http://prometheus-httproute-sd.blackbox-exporter.svc.cluster.local:8080/targets
+  relabelings:
+    - sourceLabels: [scheme, __address__, path]
+      regex: (.+);(.+);(.+)
+      replacement: ${1}://${2}${3}
+      targetLabel: __param_target
+    - targetLabel: __address__
+      replacement: prometheus-blackbox-exporter.blackbox-exporter.svc.cluster.local:9115
+    - sourceLabels: [__address__]
+      targetLabel: __param_target
+    - sourceLabels: [__param_target]
+      targetLabel: instance

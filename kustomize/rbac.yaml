@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-httproute-sd-sa
+  namespace: blackbox-exporter
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus-httproute-sd-viewer
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes", "gateways"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-httproute-sd-binding
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-httproute-sd-sa
+    namespace: blackbox-exporter
+roleRef:
+  kind: ClusterRole
+  name: prometheus-httproute-sd-viewer
+  apiGroup: rbac.authorization.k8s.io

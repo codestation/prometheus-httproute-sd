@@ -1,0 +1,50 @@
+steps:
+  lint-and-test:
+    image: golangci/golangci-lint:v2.11.4
+    commands:
+      - golangci-lint run -v --timeout 10m ./...
+      - go test -coverprofile cover.out -v ./...
+      - go tool cover -func cover.out
+    environment:
+      GOPROXY:
+        from_secret: goproxy_url
+
+  build:
+    image: woodpeckerci/plugin-docker-buildx:6.0.4
+    settings:
+      registry: registry.megpoid.dev
+      repo: registry.megpoid.dev/codestation/prometheus-httproute-sd
+      tags:
+        - '${CI_COMMIT_BRANCH}'
+        - '${CI_COMMIT_BRANCH}-${CI_COMMIT_SHA:0:10}'
+      config:
+        from_secret: registry_credentials
+    when:
+      event:
+        - push
+        - manual
+
+  build-tag:
+    image: woodpeckerci/plugin-docker-buildx:6.0.4
+    settings:
+      registry: registry.megpoid.dev
+      repo: registry.megpoid.dev/codestation/prometheus-httproute-sd
+      tags:
+        - latest
+        - ${CI_COMMIT_TAG##v}
+        - '${CI_COMMIT_BRANCH}'
+        - '${CI_COMMIT_BRANCH}-${CI_COMMIT_SHA:0:10}'
+      build_args:
+        CI_COMMIT_TAG: "${CI_COMMIT_TAG}"
+      config:
+        from_secret: registry_credentials
+    when:
+      event: tag
+
+when:
+  event:
+    - push
+    - tag
+    - manual
+  branch:
+    - master

@@ -1,0 +1,13 @@
+image:
+  pullSecrets:
+    - registry-credentials
+
+nodeSelector:
+  kubernetes.io/os: linux
+
+resources:
+  limits:
+    memory: 64Mi
+  requests:
+    cpu: 10m
+    memory: 32Mi
