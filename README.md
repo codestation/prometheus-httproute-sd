@@ -82,14 +82,18 @@ Add the following to your Prometheus configuration to use Gateway Service Discov
 scrape_configs:
   - job_name: 'blackbox_http'
     http_sd_configs:
-      - url: 'http://prometheus-httproute-sd:8080/targets'
+      - url: 'http://prometheus-httproute-sd.blackbox-exporter:8080/targets'
     relabel_configs:
+      - source_labels: [scheme, __address__, path]
+        regex: (.+);(.+);(.+)
+        replacement: ${1}://${2}${3}
+        target_label: __param_target
+      - target_label: __address__
+        replacement: prometheus-blackbox-exporter.blackbox-exporter:9115
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [__param_target]
         target_label: instance
-      - target_label: __address__
-        replacement: blackbox-exporter:9115  # blackbox_exporter address
 ```
 
 ### blackbox_exporter Configuration
@@ -114,9 +118,13 @@ modules:
 The service discovery adds the following labels to targets:
 
 - `namespace`: Kubernetes namespace of the HTTPRoute
-- `route_name`: Name of the HTTPRoute
-- `job`: Set to "prometheus-httproute-sd"
-- `kubernetes_httproute_label_<key>`: Route labels prefixed with `kubernetes_httproute_label_`
+- `name`: Name of the HTTPRoute
+- `scheme`: Protocol used (http or https)
+- `path`: HTTP path from the route rules
+- `gw_name`: Name of the parent Gateway
+- `gw_namespace`: Namespace of the parent Gateway
+- `gw_class_name`: Gateway class name of the parent Gateway
+- `httproute_annotation_<key>`: Route annotations prefixed with `httproute_annotation_`
 
 ## License
 
