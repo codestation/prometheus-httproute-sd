@@ -48,11 +48,34 @@ The application can be configured using environment variables:
 - `KUBECONFIG`: Path to the Kubernetes configuration file (optional, defaults to in-cluster config)
 - `PORT`: Port to run the server on (default: 8080)
 - `ROUTE_LABELS`: Comma-separated list of key=value pairs to filter HTTPRoutes by labels (optional)
+- `ANNOTATION_FILTER_INCLUDE`: Regex pattern to include only annotations matching this pattern (optional)
+- `ANNOTATION_FILTER_EXCLUDE`: Regex pattern to exclude annotations matching this pattern (optional)
 
-Example:
+Examples:
 ```bash
+# Filter HTTPRoutes by labels
 export ROUTE_LABELS="app=myapp,version=v1"
+
+# Include only annotations containing "prometheus"
+export ANNOTATION_FILTER_INCLUDE="prometheus\.io/"
+
+# Exclude annotations starting with "internal-"
+export ANNOTATION_FILTER_EXCLUDE="^internal-"
+
+# Combine include and exclude patterns
+export ANNOTATION_FILTER_INCLUDE="(monitoring|metrics)"
+export ANNOTATION_FILTER_EXCLUDE="^internal-"
 ```
+
+### Annotation Filtering
+
+By default, all HTTPRoute annotations are included in the target labels (with `httproute_annotation_` prefix).
+
+Use `ANNOTATION_FILTER_INCLUDE` and/or `ANNOTATION_FILTER_EXCLUDE` to control which annotations are converted to labels:
+
+- If `ANNOTATION_FILTER_INCLUDE` is set, only annotations matching this regex pattern are included
+- If `ANNOTATION_FILTER_EXCLUDE` is set, annotations matching this regex pattern are excluded
+- If both are set, an annotation must match the include pattern AND not match the exclude pattern to be included
 
 ## Usage
 
@@ -124,7 +147,7 @@ The service discovery adds the following labels to targets:
 - `gw_name`: Name of the parent Gateway
 - `gw_namespace`: Namespace of the parent Gateway
 - `gw_class_name`: Gateway class name of the parent Gateway
-- `httproute_annotation_<key>`: Route annotations prefixed with `httproute_annotation_`
+- `httproute_annotation_<key>`: Route annotations prefixed with `httproute_annotation_` (filtered by `ANNOTATION_FILTER_INCLUDE` and `ANNOTATION_FILTER_EXCLUDE` if set)
 
 ## License
 

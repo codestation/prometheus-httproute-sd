@@ -9,11 +9,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	v1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -29,10 +34,12 @@ type TargetGroup struct {
 }
 
 type DiscoveryServer struct {
-	lister         gwlisters.HTTPRouteLister
-	gatewayLister  gwlisters.GatewayLister
-	listenerLister gwlisters.ListenerSetLister
-	labels         map[string]string
+	lister                     gwlisters.HTTPRouteLister
+	gatewayLister              gwlisters.GatewayLister
+	dynamicClient              dynamic.Interface
+	labels                     map[string]string
+	annotationIncludePattern    *regexp.Regexp
+	annotationExcludePattern    *regexp.Regexp
 }
 
 // gatewayInfo holds information about a gateway and its listener
@@ -69,10 +76,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	dynamicClient, err := dynamic.NewForConfig(config)
+	if err != nil {
+		slog.Error("Failed to create dynamic client", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+
 	factory := gwinformers.NewSharedInformerFactory(clientSet, time.Minute*10)
 	httpRouteInformer := factory.Gateway().V1().HTTPRoutes()
 	gatewayInformer := factory.Gateway().V1().Gateways()
-	listenerSetInformer := factory.Gateway().V1().ListenerSets()
 
 	routeLabels := make(map[string]string)
 	pairs := strings.SplitSeq(os.Getenv("ROUTE_LABELS"), ",")
@@ -88,11 +100,35 @@ func main() {
 		}
 	}
 
+	// Compile annotation filter patterns
+	var annotationIncludePattern *regexp.Regexp
+	var annotationExcludePattern *regexp.Regexp
+	
+	if includePattern := os.Getenv("ANNOTATION_FILTER_INCLUDE"); includePattern != "" {
+		var err error
+		annotationIncludePattern, err = regexp.Compile(includePattern)
+		if err != nil {
+			slog.Error("Failed to compile ANNOTATION_FILTER_INCLUDE pattern", slog.String("error", err.Error()))
+			os.Exit(1)
+		}
+	}
+	
+	if excludePattern := os.Getenv("ANNOTATION_FILTER_EXCLUDE"); excludePattern != "" {
+		var err error
+		annotationExcludePattern, err = regexp.Compile(excludePattern)
+		if err != nil {
+			slog.Error("Failed to compile ANNOTATION_FILTER_EXCLUDE pattern", slog.String("error", err.Error()))
+			os.Exit(1)
+		}
+	}
+
 	server := &DiscoveryServer{
-		lister:         httpRouteInformer.Lister(),
-		gatewayLister:  gatewayInformer.Lister(),
-		listenerLister: listenerSetInformer.Lister(),
-		labels:         routeLabels,
+		lister:                  httpRouteInformer.Lister(),
+		gatewayLister:           gatewayInformer.Lister(),
+		dynamicClient:           dynamicClient,
+		labels:                  routeLabels,
+		annotationIncludePattern: annotationIncludePattern,
+		annotationExcludePattern: annotationExcludePattern,
 	}
 
 	stopCh := make(chan struct{})
@@ -158,7 +194,7 @@ func extractListenerInfo(listener v1.Listener) ListenerInfo {
 }
 
 // getParentListenerInfo retrieves listener information from a parent reference
-func (s *DiscoveryServer) getParentListenerInfo(ref v1.ParentReference, namespace string) (*v1.Gateway, *ListenerInfo, error) {
+func (s *DiscoveryServer) getParentListenerInfo(ctx context.Context, ref v1.ParentReference, namespace string) (*v1.Gateway, *ListenerInfo, error) {
 	// Determine the kind of parent resource (default to Gateway)
 	kind := v1.Kind("Gateway")
 	if ref.Kind != nil {
@@ -173,23 +209,63 @@ func (s *DiscoveryServer) getParentListenerInfo(ref v1.ParentReference, namespac
 		}
 		return gw, s.findGatewayListener(gw.Spec.Listeners, ref.SectionName), nil
 	case "ListenerSet":
-		ls, err := s.listenerLister.ListenerSets(namespace).Get(string(ref.Name))
+		ls, err := s.dynamicClient.Resource(schema.GroupVersionResource{
+			Group:    "gateway.networking.k8s.io",
+			Version:  "v1",
+			Resource: "listenersets",
+		}).Namespace(namespace).Get(ctx, string(ref.Name), metav1.GetOptions{})
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to get listener set: %w", err)
 		}
 
-		var ns string
-		if ls.Spec.ParentRef.Namespace != nil {
-			ns = string(*ls.Spec.ParentRef.Namespace)
-		} else {
-			ns = ls.Namespace
+		// Convert unstructured ListenerSet to structured
+		lsStruct := &v1.ListenerSet{}
+		err = runtime.DefaultUnstructuredConverter.FromUnstructured(ls.Object, lsStruct)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to convert listener set: %w", err)
 		}
 
-		gw, err := s.gatewayLister.Gateways(ns).Get(string(ls.Spec.ParentRef.Name))
+		var ns string
+		if lsStruct.Spec.ParentRef.Namespace != nil {
+			ns = string(*lsStruct.Spec.ParentRef.Namespace)
+		} else {
+			ns = lsStruct.Namespace
+		}
+
+		gw, err := s.gatewayLister.Gateways(ns).Get(string(lsStruct.Spec.ParentRef.Name))
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to get parent gateway for listener set: %w", err)
 		}
-		return gw, s.findListenerSetListener(ls.Spec.Listeners, ref.SectionName), nil
+		return gw, s.findListenerSetListener(lsStruct.Spec.Listeners, ref.SectionName), nil
+	case "XListenerSet":
+		ls, err := s.dynamicClient.Resource(schema.GroupVersionResource{
+			Group:    "gateway.networking.x-k8s.io",
+			Version:  "v1alpha1",
+			Resource: "xlistenersets",
+		}).Namespace(namespace).Get(ctx, string(ref.Name), metav1.GetOptions{})
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to get listener set: %w", err)
+		}
+
+		// Convert unstructured ListenerSet to structured
+		lsStruct := &v1.ListenerSet{}
+		err = runtime.DefaultUnstructuredConverter.FromUnstructured(ls.Object, lsStruct)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to convert listener set: %w", err)
+		}
+
+		var ns string
+		if lsStruct.Spec.ParentRef.Namespace != nil {
+			ns = string(*lsStruct.Spec.ParentRef.Namespace)
+		} else {
+			ns = lsStruct.Namespace
+		}
+
+		gw, err := s.gatewayLister.Gateways(ns).Get(string(lsStruct.Spec.ParentRef.Name))
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to get parent gateway for listener set: %w", err)
+		}
+		return gw, s.findListenerSetListener(lsStruct.Spec.Listeners, ref.SectionName), nil
 	default:
 		return nil, nil, fmt.Errorf("unsupported parent kind: %s", kind)
 	}
@@ -219,7 +295,10 @@ func (s *DiscoveryServer) findListenerSetListener(listeners []v1.ListenerEntry, 
 	return nil
 }
 
-func (s *DiscoveryServer) handleDiscovery(w http.ResponseWriter, _ *http.Request) {
+func (s *DiscoveryServer) handleDiscovery(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
 	routes, err := s.lister.List(labels.Everything())
 	if err != nil {
 		http.Error(w, "Failed to list routes", http.StatusInternalServerError)
@@ -245,7 +324,7 @@ func (s *DiscoveryServer) handleDiscovery(w http.ResponseWriter, _ *http.Request
 			}
 
 			// Get listener information and parent gateway
-			gw, listenerInfo, err := s.getParentListenerInfo(ref, namespace)
+			gw, listenerInfo, err := s.getParentListenerInfo(ctx, ref, namespace)
 			if err != nil {
 				slog.Warn("Failed to get parent listener info", slog.String("error", err.Error()), slog.String("route", route.Name))
 				continue
@@ -373,10 +452,20 @@ func (s *DiscoveryServer) extractPathsFromRules(rules []v1.HTTPRouteRule) []stri
 	return paths
 }
 
-// annotationsToLabels converts HTTPRoute annotations to labels with a prefix
+// annotationsToLabels converts HTTPRoute annotations to labels with a prefix, filtering by patterns
 func (s *DiscoveryServer) annotationsToLabels(annotations map[string]string, prefix string) map[string]string {
 	outputLabels := make(map[string]string)
 	for k, v := range annotations {
+		// Check include pattern
+		if s.annotationIncludePattern != nil && !s.annotationIncludePattern.MatchString(k) {
+			continue
+		}
+
+		// Check exclude pattern
+		if s.annotationExcludePattern != nil && s.annotationExcludePattern.MatchString(k) {
+			continue
+		}
+
 		// Sanitize key: replace invalid label characters with underscores
 		sanitizedKey := strings.ReplaceAll(k, "/", "_")
 		sanitizedKey = strings.ReplaceAll(sanitizedKey, ".", "_")
